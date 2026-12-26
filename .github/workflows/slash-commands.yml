@@ -61,11 +61,9 @@ jobs:
                 core.setOutput('isAdmin', 'true');
               } else {
                 core.setOutput('isAdmin', 'false');
-                core.setOutput('errorMsg', `用户 ${username} 没有管理员权限（当前权限：${perm}），无法执行斜杠命令。`);
               }
             } catch (error) {
               core.setOutput('isAdmin', 'false');
-              core.setOutput('errorMsg', `用户 ${username} 不是仓库协作者，无法执行斜杠命令。`);
             }
 
       - name: 权限不足提示
@@ -76,23 +74,47 @@ jobs:
             const commentId = context.payload.comment.id;
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            const errorMsg = process.env.ERROR_MSG || '权限不足，只有仓库管理员可以执行此命令。';
-            
+            const username = context.payload.comment.user.login;
+            const tipBody = `@${username}\n对不起，您当前在此仓库中的权限不足，无法使用快捷命令。请向管理员索要权限后重试！`;
+
             if (context.payload.issue) {
+              // Issue / PR 评论场景
               await github.rest.reactions.createForIssueComment({
                 owner, repo,
                 comment_id: commentId,
                 content: 'confused'
               });
+              await github.rest.issues.createComment({
+                owner, repo,
+                issue_number: context.payload.issue.number,
+                body: tipBody
+              });
             } else if (context.payload.discussion) {
+              // Discussion 评论场景
               await github.rest.reactions.createForDiscussionComment({
                 owner, repo,
                 comment_id: commentId,
                 content: 'confused'
               });
+              const targetNumber = context.payload.discussion.number;
+              const query = `
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    discussion(number: $number) { id }
+                  }
+                }
+              `;
+              const result = await github.graphql(query, { owner, repo, number: targetNumber });
+              const discussionId = result.repository.discussion.id;
+              const mutation = `
+                mutation($discussionId: ID!, $body: String!) {
+                  addDiscussionComment(input: { discussionId: $discussionId, body: $body }) {
+                    comment { id }
+                  }
+                }
+              `;
+              await github.graphql(mutation, { discussionId, body: tipBody });
             }
-        env:
-          ERROR_MSG: ${{ steps.check_permission.outputs.errorMsg }}
 
       - name: 处理斜杠命令
         if: steps.check_permission.outputs.isAdmin == 'true'
@@ -103,8 +125,8 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const isDiscussion = !!context.payload.discussion;
-            const isPR = !!context.payload.issue?.pull_request;
-            
+            const username = context.payload.comment.user.login;
+
             const targetNumber = context.payload.issue?.number || context.payload.discussion?.number;
 
             // ==================== 标签定义 ====================
@@ -126,39 +148,30 @@ jobs:
               const query = `
                 query($owner: String!, $repo: String!, $number: Int!) {
                   repository(owner: $owner, name: $repo) {
-                    discussion(number: $number) {
-                      id
-                    }
+                    discussion(number: $number) { id }
                   }
                 }
               `;
               const result = await github.graphql(query, { owner, repo, number: targetNumber });
-              console.log('getDiscussionId:', JSON.stringify(result, null, 2));
               return result.repository.discussion.id;
             }
 
             async function getRepositoryId() {
               const query = `
                 query($owner: String!, $repo: String!) {
-                  repository(owner: $owner, name: $repo) {
-                    id
-                  }
+                  repository(owner: $owner, name: $repo) { id }
                 }
               `;
               const result = await github.graphql(query, { owner, repo });
               return result.repository.id;
             }
 
-            // ==================== 获取仓库级别所有标签 ====================
             async function getRepositoryLabels() {
               const query = `
                 query($owner: String!, $repo: String!) {
                   repository(owner: $owner, name: $repo) {
                     labels(first: 100) {
-                      nodes {
-                        id
-                        name
-                      }
+                      nodes { id name }
                     }
                   }
                 }
@@ -172,30 +185,22 @@ jobs:
               }
             }
 
-            // ==================== Discussion 标签操作（GraphQL） ====================
             async function discussionAddLabels(labels) {
               const filtered = labels.filter(l => l && l.length > 0);
               if (filtered.length === 0) return;
 
               const labelableId = await getDiscussionId();
-              console.log('labelableId:', labelableId);
-              console.log('要添加的标签:', filtered);
-
               const repoLabels = await getRepositoryLabels();
-              console.log('仓库已有标签:', repoLabels.map(l => l.name));
-
               const labelIds = [];
               const repositoryId = await getRepositoryId();
 
               for (const labelName of filtered) {
                 let existing = repoLabels.find(l => l.name === labelName);
                 if (existing) {
-                  console.log('标签已存在，直接使用:', labelName, 'ID:', existing.id);
                   labelIds.push(existing.id);
                   continue;
                 }
-
-                const color = Math.floor(Math.random()*16777215).toString(16).padStart(6, '0');
+                const color = Math.floor(Math.random() * 16777215).toString(16).padStart(6, '0');
                 const createMutation = `
                   mutation($repositoryId: ID!, $name: String!, $color: String!) {
                     createLabel(input: { repositoryId: $repositoryId, name: $name, color: $color }) {
@@ -205,43 +210,27 @@ jobs:
                 `;
                 try {
                   const createResult = await github.graphql(createMutation, {
-                    repositoryId,
-                    name: labelName,
-                    color: color
+                    repositoryId, name: labelName, color
                   });
-                  const newLabel = createResult.createLabel.label;
-                  console.log('创建标签成功:', labelName, 'ID:', newLabel.id);
-                  labelIds.push(newLabel.id);
+                  labelIds.push(createResult.createLabel.label.id);
                 } catch (createError) {
                   console.log('创建标签失败:', labelName, createError.message);
-                  const refreshedLabels = await getRepositoryLabels();
-                  const retryExisting = refreshedLabels.find(l => l.name === labelName);
-                  if (retryExisting) {
-                    console.log('重试成功，找到标签:', labelName, 'ID:', retryExisting.id);
-                    labelIds.push(retryExisting.id);
-                  } else {
-                    console.log('标签创建失败且无法找回，跳过:', labelName);
-                  }
+                  const refreshed = await getRepositoryLabels();
+                  const retry = refreshed.find(l => l.name === labelName);
+                  if (retry) labelIds.push(retry.id);
                 }
               }
 
-              if (labelIds.length === 0) {
-                console.log('没有标签可添加');
-                return;
-              }
+              if (labelIds.length === 0) return;
 
               const mutation = `
                 mutation($labelableId: ID!, $labelIds: [ID!]!) {
-                  addLabelsToLabelable(input: {
-                    labelableId: $labelableId,
-                    labelIds: $labelIds
-                  }) {
+                  addLabelsToLabelable(input: { labelableId: $labelableId, labelIds: $labelIds }) {
                     clientMutationId
                   }
                 }
               `;
-              const result = await github.graphql(mutation, { labelableId, labelIds });
-              console.log('添加标签结果:', JSON.stringify(result, null, 2));
+              await github.graphql(mutation, { labelableId, labelIds });
             }
 
             async function discussionRemoveLabel(label) {
@@ -249,9 +238,7 @@ jobs:
                 query($owner: String!, $repo: String!, $number: Int!) {
                   repository(owner: $owner, name: $repo) {
                     discussion(number: $number) {
-                      labels(first: 100) {
-                        nodes { id name }
-                      }
+                      labels(first: 100) { nodes { id name } }
                     }
                   }
                 }
@@ -262,18 +249,12 @@ jobs:
                 const labelableId = await getDiscussionId();
                 const mutation = `
                   mutation($labelableId: ID!, $labelId: ID!) {
-                    removeLabelsFromLabelable(input: {
-                      labelableId: $labelableId,
-                      labelIds: [$labelId]
-                    }) {
+                    removeLabelsFromLabelable(input: { labelableId: $labelableId, labelIds: [$labelId] }) {
                       clientMutationId
                     }
                   }
                 `;
                 await github.graphql(mutation, { labelableId, labelId: targetLabel.id });
-                console.log('移除标签成功:', label);
-              } else {
-                console.log('标签不在当前 Discussion 上，无需移除:', label);
               }
             }
 
@@ -282,9 +263,7 @@ jobs:
                 query($owner: String!, $repo: String!, $number: Int!) {
                   repository(owner: $owner, name: $repo) {
                     discussion(number: $number) {
-                      labels(first: 100) {
-                        nodes { name }
-                      }
+                      labels(first: 100) { nodes { name } }
                     }
                   }
                 }
@@ -293,53 +272,38 @@ jobs:
               return result.repository.discussion.labels.nodes.map(l => l.name);
             }
 
-            // ==================== 关闭/开启 Discussion（支持关闭原因） ====================
             async function closeDiscussionGraphQL(reason) {
               const discussionId = await getDiscussionId();
               const mutation = `
                 mutation($discussionId: ID!, $reason: DiscussionCloseReason!) {
                   closeDiscussion(input: { discussionId: $discussionId, reason: $reason }) {
-                    discussion {
-                      id
-                      stateReason
-                    }
+                    discussion { id stateReason }
                   }
                 }
               `;
-              const result = await github.graphql(mutation, { discussionId, reason });
-              console.log('关闭 Discussion 结果:', JSON.stringify(result, null, 2));
+              await github.graphql(mutation, { discussionId, reason });
             }
 
             async function reopenDiscussionGraphQL() {
               const discussionId = await getDiscussionId();
               const mutation = `
                 mutation($discussionId: ID!) {
-                  reopenDiscussion(input: { discussionId: $discussionId }) {
-                    discussion {
-                      id
-                    }
-                  }
+                  reopenDiscussion(input: { discussionId: $discussionId }) { discussion { id } }
                 }
               `;
-              const result = await github.graphql(mutation, { discussionId });
-              console.log('重新开启 Discussion 结果:', JSON.stringify(result, null, 2));
+              await github.graphql(mutation, { discussionId });
             }
 
-            // ==================== 锁定/解锁 Discussion ====================
             async function discussionLock() {
               const discussionId = await getDiscussionId();
               const mutation = `
                 mutation lock($discussionId: ID!) {
                   lockLockable(input: { lockableId: $discussionId }) {
-                    lockedRecord {
-                      locked
-                      activeLockReason
-                    }
+                    lockedRecord { locked activeLockReason }
                   }
                 }
               `;
-              const result = await github.graphql(mutation, { discussionId });
-              console.log('锁定结果:', JSON.stringify(result, null, 2));
+              await github.graphql(mutation, { discussionId });
             }
 
             async function discussionUnlock() {
@@ -347,14 +311,11 @@ jobs:
               const mutation = `
                 mutation unlock($discussionId: ID!) {
                   unlockLockable(input: { lockableId: $discussionId }) {
-                    unlockedRecord {
-                      locked
-                    }
+                    unlockedRecord { locked }
                   }
                 }
               `;
-              const result = await github.graphql(mutation, { discussionId });
-              console.log('解锁结果:', JSON.stringify(result, null, 2));
+              await github.graphql(mutation, { discussionId });
             }
 
             // ==================== API 适配器 ====================
@@ -372,34 +333,22 @@ jobs:
             async function addLabelsOnly(labels) {
               const filtered = labels.filter(l => l && l.length > 0);
               if (filtered.length === 0) return;
-
-              console.log('准备添加标签:', filtered);
-              console.log('isDiscussion:', isDiscussion);
-              console.log('targetNumber:', targetNumber);
-
               if (isDiscussion) {
                 await discussionAddLabels(filtered);
               } else {
                 await github.rest.issues.addLabels({
-                  issue_number: targetNumber,
-                  owner: owner,
-                  repo: repo,
-                  labels: filtered
+                  issue_number: targetNumber, owner, repo, labels: filtered
                 });
               }
             }
 
             async function removeLabelsOnly(labels) {
               for (const label of labels) {
-                console.log('准备移除标签:', label);
                 if (isDiscussion) {
                   await discussionRemoveLabel(label);
                 } else {
                   await github.rest.issues.removeLabel({
-                    issue_number: targetNumber,
-                    owner: owner,
-                    repo: repo,
-                    name: label
+                    issue_number: targetNumber, owner, repo, name: label
                   }).catch(() => {});
                 }
               }
@@ -413,8 +362,7 @@ jobs:
                     await discussionRemoveLabel(label);
                   } else {
                     await github.rest.issues.removeLabel({
-                      issue_number: targetNumber, owner, repo,
-                      name: label
+                      issue_number: targetNumber, owner, repo, name: label
                     }).catch(() => {});
                   }
                 }
@@ -425,8 +373,7 @@ jobs:
                   await discussionAddLabels(filtered);
                 } else {
                   await github.rest.issues.addLabels({
-                    issue_number: targetNumber, owner, repo,
-                    labels: filtered
+                    issue_number: targetNumber, owner, repo, labels: filtered
                   });
                 }
               }
@@ -437,8 +384,7 @@ jobs:
                 await discussionLock();
               } else {
                 await github.rest.issues.lock({
-                  issue_number: targetNumber, owner, repo,
-                  lock_reason: 'resolved'
+                  issue_number: targetNumber, owner, repo, lock_reason: 'resolved'
                 });
               }
             }
@@ -453,21 +399,17 @@ jobs:
               }
             }
 
-            // ==================== 重新开启 Issue/PR/Discussion ====================
             async function reopenIssue() {
               if (isDiscussion) {
                 await reopenDiscussionGraphQL();
               } else {
                 await github.rest.issues.update({
-                  issue_number: targetNumber, owner, repo,
-                  state: 'open'
+                  issue_number: targetNumber, owner, repo, state: 'open'
                 });
               }
             }
 
-            // ==================== 统一关闭函数（清除非保留标签 + 添加指定标签） ====================
             async function closeWithCleanup(state, labelsToAdd) {
-              // 1. 清除所有非保留标签
               const currentLabels = await getCurrentLabels();
               for (const label of currentLabels) {
                 if (!keepLabels.includes(label)) {
@@ -475,14 +417,11 @@ jobs:
                     await discussionRemoveLabel(label);
                   } else {
                     await github.rest.issues.removeLabel({
-                      issue_number: targetNumber, owner, repo,
-                      name: label
+                      issue_number: targetNumber, owner, repo, name: label
                     }).catch(() => {});
                   }
-                  console.log('移除标签:', label);
                 }
               }
-              // 2. 添加新标签
               if (labelsToAdd && labelsToAdd.length > 0) {
                 const filtered = labelsToAdd.filter(l => l && l.length > 0);
                 if (filtered.length > 0) {
@@ -490,22 +429,15 @@ jobs:
                     await discussionAddLabels(filtered);
                   } else {
                     await github.rest.issues.addLabels({
-                      issue_number: targetNumber, owner, repo,
-                      labels: filtered
+                      issue_number: targetNumber, owner, repo, labels: filtered
                     });
                   }
-                  console.log('添加标签:', filtered);
                 }
               }
-              // 3. 关闭 Issue/PR/Discussion
               if (isDiscussion) {
-                // 将 state 映射为 GraphQL 的 DiscussionCloseReason
-                let reason = 'RESOLVED'; // 默认
-                if (state === 'not_planned') {
-                  reason = 'OUTDATED';
-                } else if (state === 'duplicate') {
-                  reason = 'DUPLICATE';
-                }
+                let reason = 'RESOLVED';
+                if (state === 'not_planned') reason = 'OUTDATED';
+                else if (state === 'duplicate') reason = 'DUPLICATE';
                 await closeDiscussionGraphQL(reason);
               } else {
                 await github.rest.issues.update({
@@ -516,158 +448,152 @@ jobs:
               }
             }
 
-            // ==================== 命令处理 ====================
-            const body = comment.trim();
-
-            console.log('收到命令:', body);
-            console.log('isDiscussion:', isDiscussion);
-            console.log('targetNumber:', targetNumber);
-
-            if (body === '/关闭提交重复') {
-              await closeWithCleanup('duplicate', ['⛔关闭⛔', '🔁重复🔁']);
-              return;
-            }
-
-            if (body === '/关闭提交放弃') {
-              await closeWithCleanup('not_planned', ['⛔关闭⛔', '🙅拒绝 / 放弃🙅']);
-              return;
-            }
-
-            if (body === '/关闭提交完成') {
-              await closeWithCleanup('completed', ['⛔关闭⛔', '✅完成且已应用✅']);
-              return;
-            }
-
-            if (body === '/提交完成') {
-              await setLabels(['⏳完成但未应用⏳']);
-              return;
-            }
-
-            if (body === '/挂起提交') {
-              await setLabels(['⏸️挂起⏸️']);
-              return;
-            }
-
-            if (body === '/开始处理') {
-              await setLabels(['🔧处理中🔧']);
-              return;
-            }
-
-            if (body.startsWith('/开始处理 ')) {
-              const parts = body.split(' ');
-              const num = parseInt(parts[1]);
-              if (isNaN(num) || num < 0 || num > 4) {
-                await setLabels(['🔧处理中🔧']);
-              } else {
-                const priorityLabel = priorityLabels[num];
-                const finalLabels = ['🔧处理中🔧'];
-                if (priorityLabel) finalLabels.push(priorityLabel);
-                await setLabels(finalLabels);
-              }
-              return;
-            }
-
-            if (body === '/开启提交') {
-              await setLabels(['🕐等待处理🕐']);
-              await reopenIssue();
-              return;
-            }
-
-            if (body === '/关闭提交合并') {
-              await closeWithCleanup('completed', ['⛔关闭⛔', '🔀合并🔀']);
-              return;
-            }
-
-            if (body === '/等待提交者') {
-              await setLabels(['🧑‍💻等待提交者🧑‍💻']);
-              return;
-            }
-
-            if (body === '/暂无计划') {
-              await setLabels(['🗓️暂无计划🗓️']);
-              return;
-            }
-
-            if (body === '/关闭评论区') {
-              console.log('执行 /关闭评论区 命令');
-              await addLabelsOnly(['🔒评论区已锁定🔒']);
-              await lockComments();
-              return;
-            }
-
-            if (body === '/开启评论区') {
-              console.log('执行 /开启评论区 命令');
-              await removeLabelsOnly(['🔒评论区已锁定🔒']);
-              await unlockComments();
-              return;
-            }
-
-            // ==================== Discussion 专用命令 ====================
-            if (body === '/关闭讨论过时') {
-              await closeWithCleanup('not_planned', ['⛔关闭⛔', '🕰️过时🕰️']);
-              return;
-            }
-
-            if (body === '/关闭讨论完成') {
-              await closeWithCleanup('completed', ['⛔关闭⛔']);
-              return;
-            }
-
-            if (body === '/关闭讨论重复') {
-              await closeWithCleanup('duplicate', ['⛔关闭⛔', '🔁重复🔁']);
-              return;
-            }
-
-            // ==================== 开启讨论（清理非保留标签后开启） ====================
-            if (body === '/开启讨论') {
-              console.log('执行 /开启讨论 命令');
-              // 清理所有非保留标签
-              const currentLabels = await getCurrentLabels();
-              for (const label of currentLabels) {
-                if (!keepLabels.includes(label)) {
-                  if (isDiscussion) {
-                    await discussionRemoveLabel(label);
-                  } else {
-                    await github.rest.issues.removeLabel({
-                      issue_number: targetNumber, owner, repo,
-                      name: label
-                    }).catch(() => {});
+            // ==================== 发送“命令执行成功”评论 ====================
+            async function sendSuccessComment(commandText) {
+              const body = `@${username}\n${commandText} 命令执行成功`;
+              if (isDiscussion) {
+                const discussionId = await getDiscussionId();
+                const mutation = `
+                  mutation($discussionId: ID!, $body: String!) {
+                    addDiscussionComment(input: { discussionId: $discussionId, body: $body }) {
+                      comment { id }
+                    }
                   }
-                  console.log('移除标签:', label);
+                `;
+                await github.graphql(mutation, { discussionId, body });
+              } else {
+                await github.rest.issues.createComment({
+                  owner, repo,
+                  issue_number: targetNumber,
+                  body
+                });
+              }
+            }
+
+            // ==================== 命令处理函数 ====================
+            async function handleCommand(body) {
+              if (body === '/关闭提交重复') {
+                await closeWithCleanup('duplicate', ['⛔关闭⛔', '🔁重复🔁']);
+                return true;
+              }
+              if (body === '/关闭提交放弃') {
+                await closeWithCleanup('not_planned', ['⛔关闭⛔', '🙅拒绝 / 放弃🙅']);
+                return true;
+              }
+              if (body === '/关闭提交完成') {
+                await closeWithCleanup('completed', ['⛔关闭⛔', '✅完成且已应用✅']);
+                return true;
+              }
+              if (body === '/提交完成') {
+                await setLabels(['⏳完成但未应用⏳']);
+                return true;
+              }
+              if (body === '/挂起提交') {
+                await setLabels(['⏸️挂起⏸️']);
+                return true;
+              }
+              if (body === '/开始处理') {
+                await setLabels(['🔧处理中🔧']);
+                return true;
+              }
+              if (body.startsWith('/开始处理 ')) {
+                const parts = body.split(' ');
+                const num = parseInt(parts[1]);
+                if (isNaN(num) || num < 0 || num > 4) {
+                  await setLabels(['🔧处理中🔧']);
+                } else {
+                  const priorityLabel = priorityLabels[num];
+                  const finalLabels = ['🔧处理中🔧'];
+                  if (priorityLabel) finalLabels.push(priorityLabel);
+                  await setLabels(finalLabels);
                 }
+                return true;
               }
-              // 重新开启
-              await reopenIssue();
-              return;
+              if (body === '/开启提交') {
+                await setLabels(['🕐等待处理🕐']);
+                await reopenIssue();
+                return true;
+              }
+              if (body === '/关闭提交合并') {
+                await closeWithCleanup('completed', ['⛔关闭⛔', '🔀合并🔀']);
+                return true;
+              }
+              if (body === '/等待提交者') {
+                await setLabels(['🧑‍💻等待提交者🧑‍💻']);
+                return true;
+              }
+              if (body === '/暂无计划') {
+                await setLabels(['🗓️暂无计划🗓️']);
+                return true;
+              }
+              if (body === '/关闭评论区') {
+                await addLabelsOnly(['🔒评论区已锁定🔒']);
+                await lockComments();
+                return true;
+              }
+              if (body === '/开启评论区') {
+                await removeLabelsOnly(['🔒评论区已锁定🔒']);
+                await unlockComments();
+                return true;
+              }
+              if (body === '/关闭讨论过时') {
+                await closeWithCleanup('not_planned', ['⛔关闭⛔', '🕰️过时🕰️']);
+                return true;
+              }
+              if (body === '/关闭讨论完成') {
+                await closeWithCleanup('completed', ['⛔关闭⛔']);
+                return true;
+              }
+              if (body === '/关闭讨论重复') {
+                await closeWithCleanup('duplicate', ['⛔关闭⛔', '🔁重复🔁']);
+                return true;
+              }
+              if (body === '/开启讨论') {
+                const currentLabels = await getCurrentLabels();
+                for (const label of currentLabels) {
+                  if (!keepLabels.includes(label)) {
+                    if (isDiscussion) {
+                      await discussionRemoveLabel(label);
+                    } else {
+                      await github.rest.issues.removeLabel({
+                        issue_number: targetNumber, owner, repo, name: label
+                      }).catch(() => {});
+                    }
+                  }
+                }
+                await reopenIssue();
+                return true;
+              }
+              if (body.startsWith('/增加标签 ')) {
+                const labelPart = body.substring('/增加标签 '.length).trim();
+                const labels = labelPart.split(/\s+/).filter(l => l.length > 0);
+                if (labels.length > 0) await addLabelsOnly(labels);
+                return true;
+              }
+              if (body.startsWith('/移除标签 ')) {
+                const labelPart = body.substring('/移除标签 '.length).trim();
+                const labels = labelPart.split(/\s+/).filter(l => l.length > 0);
+                if (labels.length > 0) await removeLabelsOnly(labels);
+                return true;
+              }
+              if (body.startsWith('/增加并更改标签 ')) {
+                const parts = body.substring('/增加并更改标签 '.length).trim().split(/\s+/);
+                if (parts.length >= 2) {
+                  await removeLabelsOnly([parts[0]]);
+                  await addLabelsOnly([parts[1]]);
+                }
+                return true;
+              }
+              return false;
             }
 
-            if (body.startsWith('/增加标签 ')) {
-              const labelPart = body.substring('/增加标签 '.length).trim();
-              const labels = labelPart.split(/\s+/).filter(l => l.length > 0);
-              if (labels.length > 0) {
-                await addLabelsOnly(labels);
-              }
-              return;
-            }
+            // ==================== 主流程 ====================
+            const body = comment.trim();
+            console.log('收到命令:', body);
 
-            if (body.startsWith('/移除标签 ')) {
-              const labelPart = body.substring('/移除标签 '.length).trim();
-              const labels = labelPart.split(/\s+/).filter(l => l.length > 0);
-              if (labels.length > 0) {
-                await removeLabelsOnly(labels);
-              }
-              return;
+            const handled = await handleCommand(body);
+            if (handled) {
+              await sendSuccessComment(body);
+            } else {
+              console.log('未匹配任何命令');
             }
-
-            if (body.startsWith('/增加并更改标签 ')) {
-              const parts = body.substring('/增加并更改标签 '.length).trim().split(/\s+/);
-              if (parts.length >= 2) {
-                const oldLabel = parts[0];
-                const newLabel = parts[1];
-                await removeLabelsOnly([oldLabel]);
-                await addLabelsOnly([newLabel]);
-              }
-              return;
-            }
-
-            console.log('未匹配任何命令');
