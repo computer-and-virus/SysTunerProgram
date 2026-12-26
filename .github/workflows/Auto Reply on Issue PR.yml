@@ -1,0 +1,40 @@
+name: Auto Reply on Issue and PR
+
+on:
+  issues:
+    types: [opened]
+  pull_request:
+    types: [opened]
+
+jobs:
+  auto-reply:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+
+    steps:
+      - name: 自动回复 Issue / PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            if (context.eventName === 'issues') {
+              const user = context.payload.issue.user.login;
+              const body = `@${user}\n您好，非常感谢您提出 Issue，我们十分注重用户反馈，您的 Issue 已被纳入仓库，正在排队等待管理员处理，请您耐心等待，处理结果将会实时通知。你可选择等待处理结果或进入其它页面接着逛逛哦！`;
+              await github.rest.issues.createComment({
+                owner, repo,
+                issue_number: context.payload.issue.number,
+                body
+              });
+            } else if (context.eventName === 'pull_request') {
+              const user = context.payload.pull_request.user.login;
+              const body = `@${user}\n您好，非常感谢您提出 PR，我们十分注重用户反馈，您的 PR 已被纳入仓库，正在排队等待管理员处理，请您耐心等待，处理结果将会实时通知。你可选择等待处理结果或进入其它页面接着逛逛哦！`;
+              await github.rest.issues.createComment({
+                owner, repo,
+                issue_number: context.payload.pull_request.number,
+                body
+              });
+            }
