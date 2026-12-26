@@ -12,7 +12,9 @@ jobs:
   slash-commands:
     if: |
       (github.event.issue || github.event.discussion) &&
-      (github.event.comment.body == '/关闭提交重复' ||
+      (github.event.comment.body == '/查看全部指令' ||
+       github.event.comment.body == '/关闭提交重复' ||
+       startsWith(github.event.comment.body, '/关闭提交重复 ') ||
        github.event.comment.body == '/关闭提交放弃' ||
        github.event.comment.body == '/关闭提交完成' ||
        startsWith(github.event.comment.body, '/开始处理 ') ||
@@ -78,11 +80,8 @@ jobs:
             const tipBody = `@${username}\n对不起，您当前在此仓库中的权限不足，无法使用快捷命令。请向管理员索要权限后重试！`;
 
             if (context.payload.issue) {
-              // Issue / PR 评论场景
               await github.rest.reactions.createForIssueComment({
-                owner, repo,
-                comment_id: commentId,
-                content: 'confused'
+                owner, repo, comment_id: commentId, content: 'confused'
               });
               await github.rest.issues.createComment({
                 owner, repo,
@@ -90,11 +89,8 @@ jobs:
                 body: tipBody
               });
             } else if (context.payload.discussion) {
-              // Discussion 评论场景
               await github.rest.reactions.createForDiscussionComment({
-                owner, repo,
-                comment_id: commentId,
-                content: 'confused'
+                owner, repo, comment_id: commentId, content: 'confused'
               });
               const targetNumber = context.payload.discussion.number;
               const query = `
@@ -125,8 +121,8 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const isDiscussion = !!context.payload.discussion;
+            const isPR = !!context.payload.issue?.pull_request;
             const username = context.payload.comment.user.login;
-
             const targetNumber = context.payload.issue?.number || context.payload.discussion?.number;
 
             // ==================== 标签定义 ====================
@@ -142,6 +138,37 @@ jobs:
               3: '🔴优先度：高🔴',
               4: '🔥优先度：极高🔥'
             };
+
+            // ==================== 命令列表文案 ====================
+            const COMMANDS_LIST = [
+              '可用的斜杠命令列表：',
+              '',
+              '**Issue / PR 通用命令**',
+              '- `/查看全部指令` - 显示此命令列表',
+              '- `/关闭提交重复 [重复编号]` - 以「重复」原因关闭 Issue 或 PR，可附带重复编号（如 #123），仅 Issue / PR 可用',
+              '- `/关闭提交放弃` - 以「拒绝/放弃」原因关闭 Issue 或 PR，仅 Issue / PR 可用',
+              '- `/关闭提交完成` - Issue 以「完成」原因关闭；PR 合并（merged），仅 Issue / PR 可用',
+              '- `/关闭提交合并` - 以「合并」原因关闭',
+              '- `/提交完成` - 标记为「完成但未应用」',
+              '- `/挂起提交` - 标记为「挂起」',
+              '- `/开始处理 [0-4]` - 标记为「处理中」，可选优先度（0-4）',
+              '- `/开启提交` - 重新开启 Issue 或 PR',
+              '- `/等待提交者` - 标记为「等待提交者」',
+              '- `/暂无计划` - 标记为「暂无计划」',
+              '- `/关闭评论区` - 锁定评论区',
+              '- `/开启评论区` - 解锁评论区',
+              '',
+              '**Discussion 专用命令**',
+              '- `/关闭讨论过时` - 以「过时」原因关闭 Discussion',
+              '- `/关闭讨论完成` - 以「完成」原因关闭 Discussion',
+              '- `/关闭讨论重复` - 以「重复」原因关闭 Discussion',
+              '- `/开启讨论` - 重新开启 Discussion',
+              '',
+              '**标签命令**',
+              '- `/增加标签 [标签1] [标签2] ...` - 添加标签（空格分隔）',
+              '- `/移除标签 [标签1] [标签2] ...` - 移除标签',
+              '- `/增加并更改标签 [旧标签] [新标签]` - 移除旧标签并添加新标签'
+            ].join('\n');
 
             // ==================== GraphQL 辅助函数 ====================
             async function getDiscussionId() {
@@ -170,9 +197,7 @@ jobs:
               const query = `
                 query($owner: String!, $repo: String!) {
                   repository(owner: $owner, name: $repo) {
-                    labels(first: 100) {
-                      nodes { id name }
-                    }
+                    labels(first: 100) { nodes { id name } }
                   }
                 }
               `;
@@ -409,7 +434,10 @@ jobs:
               }
             }
 
-            async function closeWithCleanup(state, labelsToAdd) {
+            // ==================== 统一关闭函数 ====================
+            // options.mergeInsteadOfClose：Issue/PR 场景下，PR 优先尝试 merge（对应 /关闭提交完成）
+            async function closeWithCleanup(state, labelsToAdd, options = {}) {
+              // 1. 清除非保留标签
               const currentLabels = await getCurrentLabels();
               for (const label of currentLabels) {
                 if (!keepLabels.includes(label)) {
@@ -422,6 +450,7 @@ jobs:
                   }
                 }
               }
+              // 2. 添加新标签
               if (labelsToAdd && labelsToAdd.length > 0) {
                 const filtered = labelsToAdd.filter(l => l && l.length > 0);
                 if (filtered.length > 0) {
@@ -434,11 +463,33 @@ jobs:
                   }
                 }
               }
+              // 3. 关闭 / merge
               if (isDiscussion) {
                 let reason = 'RESOLVED';
                 if (state === 'not_planned') reason = 'OUTDATED';
                 else if (state === 'duplicate') reason = 'DUPLICATE';
                 await closeDiscussionGraphQL(reason);
+              } else if (isPR && options.mergeInsteadOfClose) {
+                // PR 场景：先尝试 merge（merged 后 PR 自动变为 closed）
+                let merged = false;
+                try {
+                  await github.rest.pulls.merge({
+                    owner, repo,
+                    pull_number: targetNumber,
+                    merge_method: 'merge'
+                  });
+                  merged = true;
+                  console.log('PR 合并成功');
+                } catch (e) {
+                  console.log('PR merge 失败，退回普通关闭:', e.message);
+                }
+                if (!merged) {
+                  await github.rest.issues.update({
+                    issue_number: targetNumber, owner, repo,
+                    state: 'closed',
+                    state_reason: state || 'completed'
+                  });
+                }
               } else {
                 await github.rest.issues.update({
                   issue_number: targetNumber, owner, repo,
@@ -448,9 +499,8 @@ jobs:
               }
             }
 
-            // ==================== 发送“命令执行成功”评论 ====================
-            async function sendSuccessComment(commandText) {
-              const body = `@${username}\n${commandText} 命令执行成功`;
+            // ==================== 发送评论（Issue / PR / Discussion） ====================
+            async function sendComment(text) {
               if (isDiscussion) {
                 const discussionId = await getDiscussionId();
                 const mutation = `
@@ -460,41 +510,99 @@ jobs:
                     }
                   }
                 `;
-                await github.graphql(mutation, { discussionId, body });
+                await github.graphql(mutation, { discussionId, body: text });
               } else {
                 await github.rest.issues.createComment({
                   owner, repo,
                   issue_number: targetNumber,
-                  body
+                  body: text
                 });
               }
             }
 
-            // ==================== 命令处理函数 ====================
+            // ==================== 命令处理 ====================
+            // 返回：{ handled, type, message }
+            // type = 'success'  → 发送「@user / [指令内容] 命令执行成功」
+            // type = 'custom'   → 发送 message
+            // type = 'silent'   → 不发评论
             async function handleCommand(body) {
-              if (body === '/关闭提交重复') {
+              // ---------- /查看全部指令 ----------
+              if (body === '/查看全部指令') {
+                return { handled: true, type: 'custom', message: COMMANDS_LIST };
+              }
+
+              // ---------- /关闭提交重复 [重复编号] ----------
+              if (body === '/关闭提交重复' || body.startsWith('/关闭提交重复 ')) {
+                if (isDiscussion) {
+                  return {
+                    handled: true,
+                    type: 'custom',
+                    message: `@${username}\n该命令仅适用于 Issue 或 PR，Discussion 不适用。`
+                  };
+                }
+                let dupNumber = null;
+                if (body.startsWith('/关闭提交重复 ')) {
+                  const part = body.substring('/关闭提交重复 '.length).trim();
+                  if (part) dupNumber = part;
+                }
                 await closeWithCleanup('duplicate', ['⛔关闭⛔', '🔁重复🔁']);
-                return true;
+                const typeName = isPR ? 'PR' : 'Issue';
+                const author = context.payload.issue.user.login;
+                let msg = `@${author}\n您好，再次感谢您提出 ${typeName}，我们十分注重用户反馈，但遗憾的是，您提出的 ${typeName} 现已因 重复 而被关闭`;
+                if (dupNumber) {
+                  msg += `，该 ${typeName} 与编号 ${dupNumber} 的内容相似。请重新检查后提交新 ${typeName}，谢谢！`;
+                } else {
+                  msg += `。请重新检查后提交新 ${typeName}，谢谢！`;
+                }
+                return { handled: true, type: 'custom', message: msg };
               }
+
+              // ---------- /关闭提交放弃 ----------
               if (body === '/关闭提交放弃') {
+                if (isDiscussion) {
+                  return {
+                    handled: true,
+                    type: 'custom',
+                    message: `@${username}\n该命令仅适用于 Issue 或 PR，Discussion 不适用。`
+                  };
+                }
                 await closeWithCleanup('not_planned', ['⛔关闭⛔', '🙅拒绝 / 放弃🙅']);
-                return true;
+                const typeName = isPR ? 'PR' : 'Issue';
+                const author = context.payload.issue.user.login;
+                const msg = `@${author}\n您好，再次感谢您提出 ${typeName}，我们十分注重用户反馈，但遗憾的是，您提出的 ${typeName} 现已因 拒绝/放弃 而被关闭。请重新检查后提交新 ${typeName}，谢谢！`;
+                return { handled: true, type: 'custom', message: msg };
               }
+
+              // ---------- /关闭提交完成 ----------
               if (body === '/关闭提交完成') {
-                await closeWithCleanup('completed', ['⛔关闭⛔', '✅完成且已应用✅']);
-                return true;
+                if (isDiscussion) {
+                  return {
+                    handled: true,
+                    type: 'custom',
+                    message: `@${username}\n该命令仅适用于 Issue 或 PR，Discussion 不适用。`
+                  };
+                }
+                await closeWithCleanup('completed', ['⛔关闭⛔', '✅完成且已应用✅'], {
+                  mergeInsteadOfClose: true
+                });
+                const typeName = isPR ? 'PR' : 'Issue';
+                const author = context.payload.issue.user.login;
+                const msg = `@${author}\n您好，再次感谢您提出 ${typeName}，我们十分注重用户反馈，恭喜您，您提出的 ${typeName} 已被处理完成，现已因 完成 而被关闭。期待您的新提交！`;
+                return { handled: true, type: 'custom', message: msg };
               }
+
+              // ---------- 其它原有命令 ----------
               if (body === '/提交完成') {
                 await setLabels(['⏳完成但未应用⏳']);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/挂起提交') {
                 await setLabels(['⏸️挂起⏸️']);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/开始处理') {
                 await setLabels(['🔧处理中🔧']);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body.startsWith('/开始处理 ')) {
                 const parts = body.split(' ');
@@ -507,46 +615,46 @@ jobs:
                   if (priorityLabel) finalLabels.push(priorityLabel);
                   await setLabels(finalLabels);
                 }
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/开启提交') {
                 await setLabels(['🕐等待处理🕐']);
                 await reopenIssue();
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/关闭提交合并') {
                 await closeWithCleanup('completed', ['⛔关闭⛔', '🔀合并🔀']);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/等待提交者') {
                 await setLabels(['🧑‍💻等待提交者🧑‍💻']);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/暂无计划') {
                 await setLabels(['🗓️暂无计划🗓️']);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/关闭评论区') {
                 await addLabelsOnly(['🔒评论区已锁定🔒']);
                 await lockComments();
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/开启评论区') {
                 await removeLabelsOnly(['🔒评论区已锁定🔒']);
                 await unlockComments();
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/关闭讨论过时') {
                 await closeWithCleanup('not_planned', ['⛔关闭⛔', '🕰️过时🕰️']);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/关闭讨论完成') {
                 await closeWithCleanup('completed', ['⛔关闭⛔']);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/关闭讨论重复') {
                 await closeWithCleanup('duplicate', ['⛔关闭⛔', '🔁重复🔁']);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body === '/开启讨论') {
                 const currentLabels = await getCurrentLabels();
@@ -562,19 +670,19 @@ jobs:
                   }
                 }
                 await reopenIssue();
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body.startsWith('/增加标签 ')) {
                 const labelPart = body.substring('/增加标签 '.length).trim();
                 const labels = labelPart.split(/\s+/).filter(l => l.length > 0);
                 if (labels.length > 0) await addLabelsOnly(labels);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body.startsWith('/移除标签 ')) {
                 const labelPart = body.substring('/移除标签 '.length).trim();
                 const labels = labelPart.split(/\s+/).filter(l => l.length > 0);
                 if (labels.length > 0) await removeLabelsOnly(labels);
-                return true;
+                return { handled: true, type: 'success' };
               }
               if (body.startsWith('/增加并更改标签 ')) {
                 const parts = body.substring('/增加并更改标签 '.length).trim().split(/\s+/);
@@ -582,18 +690,27 @@ jobs:
                   await removeLabelsOnly([parts[0]]);
                   await addLabelsOnly([parts[1]]);
                 }
-                return true;
+                return { handled: true, type: 'success' };
               }
-              return false;
+
+              return { handled: false };
             }
 
             // ==================== 主流程 ====================
             const body = comment.trim();
             console.log('收到命令:', body);
+            console.log('isDiscussion:', isDiscussion);
+            console.log('isPR:', isPR);
+            console.log('targetNumber:', targetNumber);
 
-            const handled = await handleCommand(body);
-            if (handled) {
-              await sendSuccessComment(body);
+            const result = await handleCommand(body);
+            if (result.handled) {
+              if (result.type === 'custom') {
+                await sendComment(result.message);
+              } else if (result.type === 'success') {
+                await sendComment(`@${username}\n${body} 命令执行成功`);
+              }
+              // type === 'silent' → 不发评论
             } else {
               console.log('未匹配任何命令');
             }
