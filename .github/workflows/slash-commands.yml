@@ -17,12 +17,13 @@ jobs:
        startsWith(github.event.comment.body, '/关闭提交重复 ') ||
        github.event.comment.body == '/关闭提交放弃' ||
        github.event.comment.body == '/关闭提交完成' ||
+       github.event.comment.body == '/关闭提交合并' ||
+       startsWith(github.event.comment.body, '/关闭提交合并 ') ||
        startsWith(github.event.comment.body, '/开始处理 ') ||
        github.event.comment.body == '/开始处理' ||
        github.event.comment.body == '/提交完成' ||
        github.event.comment.body == '/挂起提交' ||
        github.event.comment.body == '/开启提交' ||
-       github.event.comment.body == '/关闭提交合并' ||
        github.event.comment.body == '/等待提交者' ||
        github.event.comment.body == '/暂无计划' ||
        github.event.comment.body == '/关闭评论区' ||
@@ -148,12 +149,12 @@ jobs:
               '- `/关闭提交重复 [重复编号]` - 以「重复」原因关闭 Issue 或 PR，可附带重复编号（如 #123），仅 Issue / PR 可用',
               '- `/关闭提交放弃` - 以「拒绝/放弃」原因关闭 Issue 或 PR，仅 Issue / PR 可用',
               '- `/关闭提交完成` - Issue 以「完成」原因关闭；PR 合并（merged），仅 Issue / PR 可用',
-              '- `/关闭提交合并` - 以「合并」原因关闭',
+              '- `/关闭提交合并 [PR编号]` - 以「合并」原因关闭 Issue，可附带解决此 Issue 的 PR 编号（如 #123），仅 Issue 可用',
               '- `/提交完成` - 标记为「完成但未应用」',
-              '- `/挂起提交` - 标记为「挂起」',
+              '- `/挂起提交` - 标记为「挂起」，仅 Issue / PR 可用，并发送提示',
               '- `/开始处理 [0-4]` - 标记为「处理中」，可选优先度（0-4）',
               '- `/开启提交` - 重新开启 Issue 或 PR',
-              '- `/等待提交者` - 标记为「等待提交者」',
+              '- `/等待提交者` - 标记为「等待提交者」，仅 Issue / PR 可用，并发送提示',
               '- `/暂无计划` - 标记为「暂无计划」',
               '- `/关闭评论区` - 锁定评论区',
               '- `/开启评论区` - 解锁评论区',
@@ -582,13 +583,62 @@ jobs:
                 return { handled: true, type: 'custom', message: msg };
               }
 
+              // ---------- /关闭提交合并 [PR编号]（仅 Issue 可用） ----------
+              if (body === '/关闭提交合并' || body.startsWith('/关闭提交合并 ')) {
+                if (isDiscussion || isPR) {
+                  return {
+                    handled: true,
+                    type: 'custom',
+                    message: `@${username}\n该命令仅适用于 Issue，PR 或 Discussion 不适用。`
+                  };
+                }
+                let prNumber = null;
+                if (body.startsWith('/关闭提交合并 ')) {
+                  const part = body.substring('/关闭提交合并 '.length).trim();
+                  if (part) prNumber = part;
+                }
+                await closeWithCleanup('completed', ['⛔关闭⛔', '🔀合并🔀']);
+                const author = context.payload.issue.user.login;
+                let msg = `@${author}\n您好，您提出的 Issue 已被某个 PR 解决，该 Issue 现已因 合并 而被关闭。再次感谢您的 Issue，谢谢！`;
+                if (prNumber) {
+                  msg = `@${author}\n您好，您提出的 Issue 已被某个 PR 解决，PR编号：${prNumber}，该 Issue 现已因 合并 而被关闭。再次感谢您的 Issue，谢谢！`;
+                }
+                return { handled: true, type: 'custom', message: msg };
+              }
+
+              // ---------- /挂起提交（仅 Issue / PR 可用） ----------
+              if (body === '/挂起提交') {
+                if (isDiscussion) {
+                  return {
+                    handled: true,
+                    type: 'custom',
+                    message: `@${username}\n该命令仅适用于 Issue 或 PR，Discussion 不适用。`
+                  };
+                }
+                await setLabels(['⏸️挂起⏸️']);
+                const typeName = isPR ? 'PR' : 'Issue';
+                const msg = `您好，您提出的 ${typeName} 由于各种杂项原因被延后或暂停处理，目前处于挂起状态。请耐心等待管理员重新处理你的 ${typeName}，谢谢！`;
+                return { handled: true, type: 'custom', message: msg };
+              }
+
+              // ---------- /等待提交者（仅 Issue / PR 可用） ----------
+              if (body === '/等待提交者') {
+                if (isDiscussion) {
+                  return {
+                    handled: true,
+                    type: 'custom',
+                    message: `@${username}\n该命令仅适用于 Issue 或 PR，Discussion 不适用。`
+                  };
+                }
+                await setLabels(['🧑‍💻等待提交者🧑‍💻']);
+                const typeName = isPR ? 'PR' : 'Issue';
+                const msg = `您好，您提出的 ${typeName} 目前已被暂停处理，需要您根据管理员的要求补充信息或执行操作。请按要求补充信息或执行操作后，管理员将继续给您处理，谢谢！`;
+                return { handled: true, type: 'custom', message: msg };
+              }
+
               // ---------- 其它命令：只执行，不发评论 ----------
               if (body === '/提交完成') {
                 await setLabels(['⏳完成但未应用⏳']);
-                return { handled: true, type: 'success' };
-              }
-              if (body === '/挂起提交') {
-                await setLabels(['⏸️挂起⏸️']);
                 return { handled: true, type: 'success' };
               }
               if (body === '/开始处理') {
@@ -611,14 +661,6 @@ jobs:
               if (body === '/开启提交') {
                 await setLabels(['🕐等待处理🕐']);
                 await reopenIssue();
-                return { handled: true, type: 'success' };
-              }
-              if (body === '/关闭提交合并') {
-                await closeWithCleanup('completed', ['⛔关闭⛔', '🔀合并🔀']);
-                return { handled: true, type: 'success' };
-              }
-              if (body === '/等待提交者') {
-                await setLabels(['🧑‍💻等待提交者🧑‍💻']);
                 return { handled: true, type: 'success' };
               }
               if (body === '/暂无计划') {
@@ -647,7 +689,6 @@ jobs:
                 await closeWithCleanup('duplicate', ['⛔关闭⛔', '🔁重复🔁']);
                 return { handled: true, type: 'success' };
               }
-              // ---------- 修复：/开启讨论 现在会设置「等待处理」标签 ----------
               if (body === '/开启讨论') {
                 await setLabels(['🕐等待处理🕐']);
                 await reopenIssue();
