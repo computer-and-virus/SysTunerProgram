@@ -516,9 +516,6 @@ jobs:
             }
 
             // ==================== 命令处理 ====================
-            // 返回：{ handled, type, message }
-            // type = 'custom'   → 发送 message（仅 /查看全部指令 与 三条关闭提交系列命令）
-            // type = 'success'  → 只执行动作，不再发送任何评论
             async function handleCommand(body) {
               // ---------- /查看全部指令 ----------
               if (body === '/查看全部指令') {
@@ -650,19 +647,9 @@ jobs:
                 await closeWithCleanup('duplicate', ['⛔关闭⛔', '🔁重复🔁']);
                 return { handled: true, type: 'success' };
               }
+              // ---------- 修复：/开启讨论 现在会设置「等待处理」标签 ----------
               if (body === '/开启讨论') {
-                const currentLabels = await getCurrentLabels();
-                for (const label of currentLabels) {
-                  if (!keepLabels.includes(label)) {
-                    if (isDiscussion) {
-                      await discussionRemoveLabel(label);
-                    } else {
-                      await github.rest.issues.removeLabel({
-                        issue_number: targetNumber, owner, repo, name: label
-                      }).catch(() => {});
-                    }
-                  }
-                }
+                await setLabels(['🕐等待处理🕐']);
                 await reopenIssue();
                 return { handled: true, type: 'success' };
               }
