@@ -435,9 +435,7 @@ jobs:
             }
 
             // ==================== 统一关闭函数 ====================
-            // options.mergeInsteadOfClose：Issue/PR 场景下，PR 优先尝试 merge（对应 /关闭提交完成）
             async function closeWithCleanup(state, labelsToAdd, options = {}) {
-              // 1. 清除非保留标签
               const currentLabels = await getCurrentLabels();
               for (const label of currentLabels) {
                 if (!keepLabels.includes(label)) {
@@ -450,7 +448,6 @@ jobs:
                   }
                 }
               }
-              // 2. 添加新标签
               if (labelsToAdd && labelsToAdd.length > 0) {
                 const filtered = labelsToAdd.filter(l => l && l.length > 0);
                 if (filtered.length > 0) {
@@ -463,14 +460,12 @@ jobs:
                   }
                 }
               }
-              // 3. 关闭 / merge
               if (isDiscussion) {
                 let reason = 'RESOLVED';
                 if (state === 'not_planned') reason = 'OUTDATED';
                 else if (state === 'duplicate') reason = 'DUPLICATE';
                 await closeDiscussionGraphQL(reason);
               } else if (isPR && options.mergeInsteadOfClose) {
-                // PR 场景：先尝试 merge（merged 后 PR 自动变为 closed）
                 let merged = false;
                 try {
                   await github.rest.pulls.merge({
@@ -522,9 +517,8 @@ jobs:
 
             // ==================== 命令处理 ====================
             // 返回：{ handled, type, message }
-            // type = 'success'  → 发送「@user / [指令内容] 命令执行成功」
-            // type = 'custom'   → 发送 message
-            // type = 'silent'   → 不发评论
+            // type = 'custom'   → 发送 message（仅 /查看全部指令 与 三条关闭提交系列命令）
+            // type = 'success'  → 只执行动作，不再发送任何评论
             async function handleCommand(body) {
               // ---------- /查看全部指令 ----------
               if (body === '/查看全部指令') {
@@ -591,7 +585,7 @@ jobs:
                 return { handled: true, type: 'custom', message: msg };
               }
 
-              // ---------- 其它原有命令 ----------
+              // ---------- 其它命令：只执行，不发评论 ----------
               if (body === '/提交完成') {
                 await setLabels(['⏳完成但未应用⏳']);
                 return { handled: true, type: 'success' };
@@ -707,10 +701,7 @@ jobs:
             if (result.handled) {
               if (result.type === 'custom') {
                 await sendComment(result.message);
-              } else if (result.type === 'success') {
-                await sendComment(`@${username}\n${body} 命令执行成功`);
               }
-              // type === 'silent' → 不发评论
             } else {
               console.log('未匹配任何命令');
             }
